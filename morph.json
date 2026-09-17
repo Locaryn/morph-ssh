@@ -2,7 +2,7 @@
   "$schema": "https://locaryn.dev/schema/morph.json/v0.1",
   "apiVersion": "0.1",
   "name": "morph-ssh",
-  "version": "2.2.0-beta.1",
+  "version": "2.2.0",
   "description": "Exécution de commandes sur une machine distante par SSH (russh). Clé d'hôte épinglée, secrets gardés hors de la conversation.",
   "author": "Locaryn Team",
   "license": "Apache-2.0",
@@ -56,18 +56,19 @@
         "tag": "locaryn-ssh-workspaces",
         "hint": "Emplacements de travail et serveurs distants SSH"
       }
-    ],
-    "nav_items": [
-      {
-        "id": "studio",
-        "label": "Studio de génération",
-        "icon": "image"
-      }
     ]
   },
   "beta": true,
   "stability": "untested",
   "versions": [
+    {
+      "version": "2.2.0",
+      "is_beta": false,
+      "summary": "Corrige l'entrée Studio qui refermait la vue sur elle-même dès l'installation (Locaryn/Locaryn#13) ; retire le nav_items de contournement devenu inutile",
+      "tag": "v2.2.0",
+      "released_at": "2026-09-17",
+      "install_source": "Locaryn/morph-ssh#v2.2.0"
+    },
     {
       "version": "2.2.0-beta.1",
       "is_beta": true,
