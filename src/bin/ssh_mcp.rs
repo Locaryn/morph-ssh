@@ -3,7 +3,10 @@
 //! Aucun outil ne prend de secret : on désigne une machine par son
 //! identifiant, et le mot de passe ou la clé restent dans le registre privé du
 //! morph. Un secret passé en argument d'outil entrerait dans la conversation.
-use locaryn_plugin_ssh::{list_servers, probe_server, ssh_exec, trust_host_key, SshExecRequest};
+use locaryn_plugin_ssh::{
+    add_server, list_servers, probe_server, remove_server, request_access, set_access, ssh_exec,
+    ssh_upload, trust_host_key, SshExecRequest, SshUploadRequest, StoredServer,
+};
 use serde_json::{json, Value};
 use std::io::Write;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -69,7 +72,7 @@ fn tools_list() -> Value {
         "tools": [
             {
                 "name": "list_servers",
-                "description": "Les machines enregistrées dans ce morph : identifiant, hôte,                                 utilisateur, méthode d'authentification et si la clé d'hôte est                                 déjà épinglée. Aucun secret n'est rendu.",
+                "description": "Les machines enregistrées dans ce morph : identifiant, hôte,                                 utilisateur, description, si vous y avez accès (`agent_access`) et si la clé d hôte est déjà épinglée. Une machine sans accès est visible mais fermée : utilisez `request_access`. Aucun secret n est rendu.",
                 "inputSchema": { "type": "object", "properties": {} }
             },
             {
@@ -95,6 +98,47 @@ fn tools_list() -> Value {
                     },
                     "required": ["server_id", "command"]
                 }
+            },
+            {
+                "name": "request_access",
+                "description": "Demande à la personne l'accès du modèle à une machine dont `agent_access` est faux. Cela n'accorde rien : la demande s'affiche dans le panneau du morph SSH, où la personne l'accepte ou non. Donnez un motif clair, puis attendez sa réponse avant de réessayer.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "server_id": { "type": "string", "description": "Identifiant du serveur, tel que rendu par `list_servers`" },
+                        "reason": { "type": "string", "description": "Pourquoi le modèle a besoin de cette machine" }
+                    },
+                    "required": ["server_id", "reason"]
+                }
+            },
+            {
+                "name": "ssh_upload",
+                "description": "Envoie un fichier de cet ordinateur (une archive .zip, une sauvegarde…) vers une machine distante, sans le charger en mémoire. Crée le dossier de destination. Refuse d'écraser un fichier existant sauf `overwrite`. Pour l'ouvrir ensuite, utilisez `ssh_exec` (par exemple `unzip`).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "server_id": { "type": "string", "description": "Identifiant du serveur, tel que rendu par `list_servers`" },
+                        "local_path": { "type": "string", "description": "Chemin du fichier sur cet ordinateur" },
+                        "remote_path": { "type": "string", "description": "Chemin complet du fichier sur la machine distante" },
+                        "overwrite": { "type": "boolean", "description": "Écraser un fichier déjà présent (faux par défaut)" }
+                    },
+                    "required": ["server_id", "local_path", "remote_path"]
+                }
+            },
+            {
+                "name": "ui_add_server",
+                "description": "Réservé au panneau du morph : ajoute une machine au registre.",
+                "inputSchema": { "type": "object" }
+            },
+            {
+                "name": "ui_remove_server",
+                "description": "Réservé au panneau du morph : retire une machine du registre.",
+                "inputSchema": { "type": "object", "properties": { "server_id": { "type": "string" } }, "required": ["server_id"] }
+            },
+            {
+                "name": "ui_set_access",
+                "description": "Réservé au panneau du morph : accorde ou retire l'accès du modèle à une machine.",
+                "inputSchema": { "type": "object", "properties": { "server_id": { "type": "string" }, "granted": { "type": "boolean" } }, "required": ["server_id", "granted"] }
             },
             {
                 "name": "trust_host_key",
@@ -126,6 +170,31 @@ async fn call_tool(name: &str, args: Value) -> Result<Value, String> {
             let req: SshExecRequest = serde_json::from_value(args.clone())
                 .map_err(|e| format!("Paramètres SSH invalides : {e}"))?;
             Ok(json!(ssh_exec(req).await?))
+        }
+        "request_access" => Ok(json!(request_access(
+            &texte("server_id")?,
+            &texte("reason")?
+        )?)),
+        "ssh_upload" => {
+            let req: SshUploadRequest = serde_json::from_value(args.clone())
+                .map_err(|e| format!("Paramètres d'envoi invalides : {e}"))?;
+            Ok(json!(ssh_upload(req).await?))
+        }
+        "ui_add_server" => {
+            let server: StoredServer = serde_json::from_value(args.clone())
+                .map_err(|e| format!("Machine invalide : {e}"))?;
+            Ok(json!(add_server(server)?))
+        }
+        "ui_remove_server" => {
+            remove_server(&texte("server_id")?)?;
+            Ok(json!({ "removed": true }))
+        }
+        "ui_set_access" => {
+            let granted = args
+                .get("granted")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "Le paramètre « granted » manque.".to_string())?;
+            Ok(json!(set_access(&texte("server_id")?, granted)?))
         }
         "trust_host_key" => Ok(json!(
             trust_host_key(&texte("server_id")?, &texte("fingerprint")?).await?

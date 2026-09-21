@@ -54,6 +54,19 @@ pub struct StoredServer {
     /// Machine de rebond, désignée par son propre identifiant dans ce registre.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jump_via: Option<String>,
+    /// À quoi sert cette machine, dit en clair. Le modèle la voit dans
+    /// `list_servers` : c'est ce qui lui permet de savoir laquelle demander.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Le modèle peut-il s'en servir ? Faux tant que la personne ne l'a pas
+    /// coché dans le panneau du morph : une machine est visible d'emblée, mais
+    /// on n'y entre pas sans accord.
+    #[serde(default)]
+    pub agent_access: bool,
+    /// Motif d'une demande d'accès en attente, posée par le modèle. Elle ne
+    /// donne aucun droit : c'est la personne qui accorde, dans le panneau.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_request: Option<String>,
 }
 
 fn default_port() -> u16 {
@@ -72,6 +85,11 @@ pub struct ServerSummary {
     pub auth_method: &'static str,
     pub host_key_pinned: bool,
     pub jump_via: Option<String>,
+    pub description: Option<String>,
+    /// Vrai quand le modèle peut se servir de cette machine.
+    pub agent_access: bool,
+    /// Motif de la demande d'accès en attente, s'il y en a une.
+    pub access_request: Option<String>,
 }
 
 impl From<&StoredServer> for ServerSummary {
@@ -88,6 +106,9 @@ impl From<&StoredServer> for ServerSummary {
             },
             host_key_pinned: s.host_key_sha256.is_some(),
             jump_via: s.jump_via.clone(),
+            description: s.description.clone(),
+            agent_access: s.agent_access,
+            access_request: s.access_request.clone(),
         }
     }
 }
@@ -140,6 +161,88 @@ fn find_server(id: &str) -> Result<StoredServer, String> {
                 "Aucun serveur « {id} » dans le registre. `list_servers` donne les noms connus."
             )
         })
+}
+
+/// La machine, pour un usage par le modèle : refusée tant que la personne n'a
+/// pas accordé l'accès. Le message dit quoi faire, pour que le modèle demande
+/// au lieu d'insister.
+fn agent_server(id: &str) -> Result<StoredServer, String> {
+    let server = find_server(id)?;
+    if server.agent_access {
+        return Ok(server);
+    }
+    Err(format!(
+        "Accès à « {id} » non accordé. Appelez `request_access` avec le motif : la personne \
+         l'accorde dans le panneau du morph SSH. N'insistez pas avant sa réponse."
+    ))
+}
+
+/// Le modèle demande l'accès à une machine. Cela n'accorde rien : la demande
+/// s'affiche dans le panneau du morph, où la personne l'accepte ou non.
+pub fn request_access(server_id: &str, reason: &str) -> Result<ServerSummary, String> {
+    let mut servers = load_servers()?;
+    let server = servers
+        .iter_mut()
+        .find(|s| s.id == server_id)
+        .ok_or_else(|| format!("Aucun serveur « {server_id} » dans le registre."))?;
+    if !server.agent_access {
+        let motif = reason.trim();
+        server.access_request = Some(if motif.is_empty() {
+            "aucun motif donné".to_string()
+        } else {
+            motif.to_string()
+        });
+    }
+    let summary = ServerSummary::from(&*server);
+    save_servers(&servers)?;
+    Ok(summary)
+}
+
+/// Accorder ou retirer l'accès du modèle. Réservé au panneau : la personne
+/// décide, le modèle ne voit pas cet outil.
+pub fn set_access(server_id: &str, granted: bool) -> Result<ServerSummary, String> {
+    let mut servers = load_servers()?;
+    let server = servers
+        .iter_mut()
+        .find(|s| s.id == server_id)
+        .ok_or_else(|| format!("Aucun serveur « {server_id} » dans le registre."))?;
+    server.agent_access = granted;
+    // Qu'on accorde ou qu'on refuse, la demande est traitée.
+    server.access_request = None;
+    let summary = ServerSummary::from(&*server);
+    save_servers(&servers)?;
+    Ok(summary)
+}
+
+/// Ajouter une machine au registre, sans accès pour le modèle. Réservé au
+/// panneau : le secret est saisi là et n'entre jamais dans la conversation.
+pub fn add_server(mut server: StoredServer) -> Result<ServerSummary, String> {
+    let id = server.id.trim().to_string();
+    if id.is_empty() || server.host.trim().is_empty() || server.username.trim().is_empty() {
+        return Err("Nom, hôte et utilisateur sont obligatoires.".into());
+    }
+    let mut servers = load_servers()?;
+    if servers.iter().any(|s| s.id == id) {
+        return Err(format!("Une machine « {id} » existe déjà."));
+    }
+    server.id = id;
+    server.agent_access = false;
+    server.access_request = None;
+    let summary = ServerSummary::from(&server);
+    servers.push(server);
+    save_servers(&servers)?;
+    Ok(summary)
+}
+
+/// Retirer une machine du registre. Réservé au panneau.
+pub fn remove_server(server_id: &str) -> Result<(), String> {
+    let mut servers = load_servers()?;
+    let before = servers.len();
+    servers.retain(|s| s.id != server_id);
+    if servers.len() == before {
+        return Err(format!("Aucun serveur « {server_id} » dans le registre."));
+    }
+    save_servers(&servers)
 }
 
 // ── Construction de la cible ────────────────────────────────────────────────
@@ -238,7 +341,7 @@ pub async fn ssh_exec(req: SshExecRequest) -> Result<SshExecResult, String> {
     if req.command.trim().is_empty() {
         return Err("Commande vide : rien à exécuter.".into());
     }
-    let server = find_server(&req.server_id)?;
+    let server = agent_server(&req.server_id)?;
     let client = connect(&server).await?;
 
     // `cd` échoue bruyamment si le dossier n'existe pas : mieux vaut ça qu'une
@@ -267,6 +370,78 @@ pub fn list_servers() -> Result<Vec<ServerSummary>, String> {
     Ok(load_servers()?.iter().map(ServerSummary::from).collect())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshUploadRequest {
+    pub server_id: String,
+    /// Fichier de cette machine à envoyer (une archive `.zip`, par exemple).
+    pub local_path: String,
+    /// Où le poser sur la machine distante.
+    pub remote_path: String,
+    /// Écraser un fichier déjà présent. Faux par défaut : on ne remplace pas
+    /// en silence ce qui existe.
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SshUploadResult {
+    pub bytes_sent: u64,
+    pub remote_path: String,
+}
+
+/// Envoyer un fichier local vers la machine distante.
+///
+/// Le fichier passe par un canal d'exécution (`cat > fichier`) : il ne demande
+/// aucun sous-système SFTP côté serveur, et se comporte pareil partout où un
+/// shell répond. Il est lu en flux, jamais chargé en mémoire.
+pub async fn ssh_upload(req: SshUploadRequest) -> Result<SshUploadResult, String> {
+    let remote = req.remote_path.trim();
+    if remote.is_empty() || remote.ends_with('/') {
+        return Err("Le chemin distant doit nommer un fichier, pas un dossier.".into());
+    }
+    let local = std::path::Path::new(req.local_path.trim());
+    if !local.is_file() {
+        return Err(format!(
+            "« {} » n'est pas un fichier lisible.",
+            local.display()
+        ));
+    }
+    let server = agent_server(&req.server_id)?;
+    let client = connect(&server).await?;
+    let command = upload_command(remote, req.overwrite);
+    let (out, code, sent) = client
+        .run_with_file(&command, local)
+        .await
+        .map_err(|e| format!("Envoi vers {} : {e}", server.host))?;
+    if code == UPLOAD_EXISTS {
+        return Err(format!(
+            "« {remote} » existe déjà sur la machine. Relancez avec `overwrite` si c'est voulu."
+        ));
+    }
+    if code != 0 {
+        return Err(format!("Envoi refusé (code {code}) : {}", out.trim()));
+    }
+    Ok(SshUploadResult {
+        bytes_sent: sent,
+        remote_path: remote.to_string(),
+    })
+}
+
+/// Code de sortie de la garde « le fichier existe déjà ».
+const UPLOAD_EXISTS: i32 = 17;
+
+/// La commande distante qui reçoit le flux : crée le dossier, refuse
+/// d'écraser sauf accord, puis écrit.
+fn upload_command(remote: &str, overwrite: bool) -> String {
+    let r = shell_quote(remote);
+    let garde = if overwrite {
+        String::new()
+    } else {
+        format!("[ ! -e {r} ] || exit {UPLOAD_EXISTS}; ")
+    };
+    format!("mkdir -p \"$(dirname {r})\" && {garde}cat > {r}")
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ProbeReport {
     pub server_id: String,
@@ -288,7 +463,7 @@ pub struct ProbeReport {
 ///
 /// Le test d'écriture se confine au dossier personnel et efface son fichier.
 pub async fn probe_server(server_id: &str) -> Result<ProbeReport, String> {
-    let server = find_server(server_id)?;
+    let server = agent_server(server_id)?;
     let client = connect(&server).await?;
     let r: ProbeResult = client
         .probe()
@@ -397,6 +572,87 @@ mod tests {
             }))
             .unwrap_err();
         assert!(err.contains("vide"), "{err}");
+    }
+
+    const UN_SERVEUR: &str =
+        r#"[{"id":"ha","host":"h","username":"u","auth":{"method":"key","path":"/k"}}]"#;
+
+    /// Une machine est visible d'emblée, mais on n'y entre pas sans accord.
+    #[test]
+    fn une_machine_sans_accord_est_visible_mais_fermee() {
+        let _garde = registre_temporaire("ferme", UN_SERVEUR);
+        let vus = list_servers().unwrap();
+        assert_eq!(vus.len(), 1);
+        assert!(!vus[0].agent_access);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let err = rt
+            .block_on(ssh_exec(SshExecRequest {
+                server_id: "ha".into(),
+                command: "uptime".into(),
+                working_dir: None,
+            }))
+            .unwrap_err();
+        assert!(err.contains("request_access"), "{err}");
+        let err = rt.block_on(probe_server("ha")).unwrap_err();
+        assert!(err.contains("non accordé"), "{err}");
+    }
+
+    /// Demander n'accorde rien ; la personne accorde, et la demande se referme.
+    #[test]
+    fn une_demande_n_accorde_rien_et_l_accord_la_referme() {
+        let _garde = registre_temporaire("demande", UN_SERVEUR);
+        let vu = request_access("ha", "restaurer une sauvegarde").unwrap();
+        assert!(!vu.agent_access);
+        assert_eq!(
+            vu.access_request.as_deref(),
+            Some("restaurer une sauvegarde")
+        );
+        assert!(agent_server("ha").is_err());
+
+        let vu = set_access("ha", true).unwrap();
+        assert!(vu.agent_access);
+        assert!(vu.access_request.is_none());
+        assert!(agent_server("ha").is_ok());
+
+        let vu = set_access("ha", false).unwrap();
+        assert!(!vu.agent_access);
+    }
+
+    #[test]
+    fn ajouter_une_machine_ne_donne_pas_l_acces_et_refuse_les_doublons() {
+        let _garde = registre_temporaire("ajout", "[]");
+        let neuf = |id: &str| StoredServer {
+            id: id.into(),
+            label: None,
+            host: "h".into(),
+            port: 22,
+            username: "u".into(),
+            auth: StoredAuth::Key {
+                path: "/k".into(),
+                passphrase: None,
+            },
+            host_key_sha256: None,
+            jump_via: None,
+            description: Some("domotique".into()),
+            agent_access: true,
+            access_request: None,
+        };
+        let vu = add_server(neuf("ha")).unwrap();
+        assert!(!vu.agent_access, "l'accès ne s'accorde pas à la création");
+        assert!(add_server(neuf("ha")).unwrap_err().contains("existe déjà"));
+        assert!(add_server(neuf(" ")).is_err());
+        remove_server("ha").unwrap();
+        assert!(list_servers().unwrap().is_empty());
+        assert!(remove_server("ha").is_err());
+    }
+
+    #[test]
+    fn l_envoi_cree_le_dossier_et_refuse_d_ecraser() {
+        let cmd = upload_command("/config/a b.zip", false);
+        assert!(cmd.contains("mkdir -p"), "{cmd}");
+        assert!(cmd.contains("'/config/a b.zip'"), "{cmd}");
+        assert!(cmd.contains("exit 17"), "{cmd}");
+        assert!(!upload_command("/x", true).contains("exit 17"));
     }
 
     #[test]

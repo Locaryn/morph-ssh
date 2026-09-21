@@ -188,6 +188,36 @@ impl SshClient {
         Ok((String::from_utf8_lossy(&out).into_owned(), code))
     }
 
+    /// Lance une commande dont l'entrée standard est le contenu d'un fichier
+    /// local, lu en flux. Rend (sortie, code de retour, octets envoyés).
+    pub async fn run_with_file(
+        &self,
+        command: &str,
+        local: &std::path::Path,
+    ) -> Result<(String, i32, u64)> {
+        let file = tokio::fs::File::open(local)
+            .await
+            .with_context(|| format!("ouverture de {}", local.display()))?;
+        let sent = file.metadata().await?.len();
+        let mut channel = self.handle.channel_open_session().await?;
+        channel.exec(true, command.as_bytes()).await?;
+        channel.data(file).await?;
+        channel.eof().await?;
+
+        let mut out: Vec<u8> = Vec::new();
+        let mut code: i32 = -1;
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::Data { ref data } => out.extend_from_slice(data),
+                ChannelMsg::ExtendedData { ref data, .. } => out.extend_from_slice(data),
+                ChannelMsg::ExitStatus { exit_status } => code = exit_status as i32,
+                ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        Ok((String::from_utf8_lossy(&out).into_owned(), code, sent))
+    }
+
     /// Read-mostly, self-cleaning capability probe.
     pub async fn probe(&self) -> Result<ProbeResult> {
         let mut r = ProbeResult {
