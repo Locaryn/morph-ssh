@@ -29,7 +29,7 @@
   }
 
   function erreur(e) {
-    return String((e && e.message) || e).replace(/^Error:\s*/, "");
+    return String((e && e.message) || e).replace(/^Error:\s*/, "").replace(/^JSON-RPC error: code=-?\d+, message=/, "");
   }
 
   function tool(name, args) {
@@ -88,6 +88,8 @@
 
     connectedCallback() {
       injectStyle();
+      // L'écran dit qu'il lit, au lieu de rester vide jusqu'à la réponse.
+      this.render();
       this.refresh();
       // Le modèle peut demander un accès pendant que le panneau est ouvert.
       var self = this;
